@@ -1,0 +1,20 @@
+# 含 LittleSkin 账号密码等凭据，绝不提交
+auth.json
+
+# 微软正版令牌（含 refresh_token），绝不提交
+msauth.json
+
+# 打包产物与日志
+dist/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+
+# 反编译参考源码（体积大，不纳入仓库）
+参考源码/
+
+# 工具/编辑器临时目录
+.trae/
+.screenshots/
