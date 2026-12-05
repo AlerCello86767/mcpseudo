@@ -25,9 +25,13 @@ DEFAULT_PORT = 12345
 # op -> 位置参数列表（按顺序）
 PARAMS = {
     "state": [],
+    "observe": [],
+    "get_players": [],
+    "events": ["since", "limit"],
+    "wait_event": ["since", "timeout"],
     "look": ["yaw", "pitch"],
     "look_at": ["x", "y", "z"],
-    "move_to": ["x", "y", "z"],
+    "move_to": ["x", "y", "z", "step"],
     "stop": [],
     "select_slot": ["slot"],
     "use_item": ["hand"],
@@ -49,9 +53,13 @@ PARAMS = {
 HELP = """\
 可用指令（简写或原始 JSON 均可）：
   state                         查看状态
+  observe                       完整观察快照（自身/玩家/实体/背包/最近聊天）
+  get_players                   查看 Tab 玩家列表
+  events [since] [limit]        按游标增量读事件（不消费）
+  wait_event [since] [timeout]  阻塞等待新事件
   look <yaw> <pitch>            设置朝向
   look_at <x> <y> <z>           看向某点
-  move_to <x> <y> <z>           走到坐标
+  move_to <x> <y> <z> [step]    走到坐标（step 默认 0.28）
   stop                          停止移动
   select_slot <0-8>             切换快捷栏
   use_item [hand]               右键

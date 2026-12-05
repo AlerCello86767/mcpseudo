@@ -134,11 +134,22 @@ class ControlServer:
             return {"id": request_id, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     # ------------------------------------------------------------------ 指令分派
+    # 只读 / 无需独占的指令：不持 _op_lock，避免 move_to 执行期间被阻塞。
+    # AI agent 需要边移动边观察，这里的并发读很关键。
+    _CONCURRENT_OPS = frozenset(
+        {
+            "stop", "state", "observe", "events", "wait_event", "get_players",
+            "get_inventory", "get_container", "get_entities", "disconnect",
+        }
+    )
+
     def _dispatch(self, request: dict) -> dict:
         op = request.get("op")
         if op == "stop":
             self.bot.stop_move()
             return {"stopped": True}
+        if op in self._CONCURRENT_OPS:
+            return self._run(op, request)
         with self._op_lock:
             return self._run(op, request)
 
@@ -146,6 +157,23 @@ class ControlServer:
         bot = self.bot
         if op == "state":
             return self._state()
+        if op == "observe":
+            return bot.observe()
+        if op == "get_players":
+            return {"players": bot.get_players()}
+        if op == "events":
+            return bot.get_events(
+                since=int(request.get("since", 0)),
+                limit=int(request.get("limit", 100)),
+                types=self._parse_types(request.get("types")),
+            )
+        if op == "wait_event":
+            timeout = request.get("timeout", 10.0)
+            return bot.wait_event(
+                since=int(request.get("since", 0)),
+                timeout=None if timeout is None else float(timeout),
+                types=self._parse_types(request.get("types")),
+            )
         if op == "look":
             bot.look(float(request["yaw"]), float(request["pitch"]))
             return {"yaw": bot.yaw, "pitch": bot.pitch}
@@ -153,8 +181,20 @@ class ControlServer:
             bot.look_at(float(request["x"]), float(request["y"]), float(request["z"]))
             return {"yaw": bot.yaw, "pitch": bot.pitch}
         if op == "move_to":
-            reached = bot.move_to(float(request["x"]), float(request["y"]), float(request["z"]))
-            return {"reached": reached, "position": list(bot.position)}
+            tx, ty, tz = float(request["x"]), float(request["y"]), float(request["z"])
+            auto_jump = request.get("auto_jump", True)
+            if isinstance(auto_jump, str):  # 兼容 "false" / "0" 这类字符串输入
+                auto_jump = auto_jump.strip().lower() not in ("0", "false", "no", "off")
+            reached = bot.move_to(
+                tx,
+                ty,
+                tz,
+                step=float(request.get("step", 0.28)),
+                auto_jump=bool(auto_jump),
+            )
+            px, py, pz = bot.position
+            distance = ((tx - px) ** 2 + (ty - py) ** 2 + (tz - pz) ** 2) ** 0.5
+            return {"reached": reached, "position": list(bot.position), "distance": round(distance, 3)}
         if op == "select_slot":
             bot.select_slot(int(request["slot"]))
             return {"held_slot": bot.held_slot}
@@ -207,16 +247,33 @@ class ControlServer:
             return {"disconnected": True}
         raise ValueError(f"未知操作: {op}")
 
+    @staticmethod
+    def _parse_types(raw) -> list[str] | None:
+        """事件类型过滤：接受列表、逗号分隔字符串或 None。"""
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            items = [part.strip() for part in raw.split(",")]
+        elif isinstance(raw, (list, tuple)):
+            items = [str(part).strip() for part in raw]
+        else:
+            raise ValueError("types 必须是数组或逗号分隔字符串")
+        items = [item for item in items if item]
+        return items or None
+
     def _state(self) -> dict:
         bot = self.bot
         return {
             "connected": bot.connected,
             "username": bot.username,
+            "uuid": str(bot.uuid),
             "position": [round(v, 3) for v in bot.position],
             "yaw": round(bot.yaw, 3),
             "pitch": round(bot.pitch, 3),
+            "on_ground": bot.on_ground,
             "health": bot.health,
             "food": bot.food,
+            "saturation": round(bot.saturation, 3),
             "dimension": bot.dimension,
             "game_mode": bot.game_mode,
             "held_slot": bot.held_slot,

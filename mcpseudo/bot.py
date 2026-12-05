@@ -22,6 +22,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -120,7 +121,14 @@ class Bot:
         self.inventory_complete = True
         self._inventory_errors: list[dict] = []
         self.entities: dict[int, dict] = {}
+        # 玩家列表（Tab 列表）：uuid 字符串 → {name, game_mode, latency, listed, display_name}
+        self.players: dict[str, dict] = {}
         self._move_stop = threading.Event()
+        # 服务端位置纠正跟踪：服务端会用 player.move 复算碰撞，穿进方块时
+        # 会发 ClientboundPlayerPosition 把我们拉回上一个合法位置。
+        self._position_epoch = 0
+        self._last_correction: tuple[float, float, float] | None = None
+        self._last_position_sent = 0.0
 
         # 打开的容器（箱子等）界面内容
         self.open_container: dict | None = None
@@ -159,6 +167,9 @@ class Bot:
         self._cond = threading.Condition(self._lock)
         self._events: list[Event] = []
         self._listeners: dict[str, list[Callable[[Event], None]]] = {}
+        # 事件环形缓冲：供外部（AI agent）按 seq 游标增量拉取，可多客户端重复读
+        self._event_seq = 0
+        self._event_log: deque[dict] = deque(maxlen=512)
 
     # ================================================================== 连接
     def connect(self, timeout: float = 60.0) -> "Bot":
@@ -517,6 +528,12 @@ class Bot:
         if packet_id == ids["teleport_entity"]:
             self._handle_teleport_entity(buf)
             return
+        if packet_id == ids["player_info_update"]:
+            self._handle_player_info_update(buf)
+            return
+        if packet_id == ids["player_info_remove"]:
+            self._handle_player_info_remove(buf)
+            return
 
         if packet_id == ids["player_position"]:
             self._handle_position(buf)
@@ -612,9 +629,14 @@ class Bot:
             pitch += self.pitch
             pitch = max(-90.0, min(90.0, pitch))
 
+        previous = self.position
         self.position = (x, y, z)
         self.yaw = yaw % 360.0
         self.pitch = pitch
+        # 服务端认为我们的位置不合法（穿墙/悬空/移动过快）时的纠正回拉。
+        if (x, y, z) != previous:
+            self._position_epoch += 1
+            self._last_correction = (x, y, z)
 
         out = PacketBuffer()
         out.write_varint(teleport_id)
@@ -835,12 +857,13 @@ class Bot:
 
     def _handle_add_entity(self, buf: PacketBuffer) -> None:
         entity_id = buf.read_varint()
-        buf.skip(16)  # UUID
+        entity_uuid = str(buf.read_uuid())  # 玩家实体的 UUID 与玩家列表一致，可用于关联名字
         type_id = buf.read_varint()
         x, y, z = buf.read_f64(), buf.read_f64(), buf.read_f64()
         with self._lock:
             self.entities[entity_id] = {
                 "id": entity_id,
+                "uuid": entity_uuid,
                 "type_id": type_id,
                 "type_name": self._registries.entity_type_name(type_id),
                 "x": x,
@@ -862,6 +885,76 @@ class Bot:
             if entity is not None:
                 entity["x"], entity["y"], entity["z"] = x, y, z
 
+    def _handle_player_info_update(self, buf: PacketBuffer) -> None:
+        """解析 Tab 玩家列表更新（0x47）。
+
+        actions 是 8 个枚举的固定位集（1 字节），随后是 entry 列表；
+        每个 entry 按 actions 的顺序依次读取对应字段。
+        """
+        mask = buf.read_u8()
+        actions = [index for index in range(8) if mask & (1 << index)]
+        count = buf.read_varint()
+        new_players: list[dict] = []
+        updated: list[dict] = []
+        for _ in range(max(0, count)):
+            uid = str(buf.read_uuid())
+            with self._lock:
+                entry = self.players.get(uid)
+                is_new = entry is None
+                if is_new:
+                    entry = {"uuid": uid, "name": None, "game_mode": None,
+                             "latency": 0, "listed": False, "display_name": None}
+                    self.players[uid] = entry
+            for action in actions:
+                if action == 0:  # ADD_PLAYER：名字 + 皮肤属性
+                    entry["name"] = buf.read_string(16)
+                    for _prop in range(max(0, buf.read_varint())):
+                        buf.read_string(64)       # property name
+                        buf.read_string(32767)    # property value
+                        if buf.read_bool():
+                            buf.read_string(1024)  # signature
+                elif action == 1:  # INITIALIZE_CHAT：签名会话（我们不需要内容）
+                    if buf.read_bool():
+                        buf.skip(16)                    # session UUID
+                        buf.read_i64()                  # expiresAt
+                        buf.skip(buf.read_varint())     # 公钥
+                        buf.skip(buf.read_varint())     # 签名
+                elif action == 2:  # UPDATE_GAME_MODE
+                    entry["game_mode"] = buf.read_varint()
+                elif action == 3:  # UPDATE_LISTED
+                    entry["listed"] = buf.read_bool()
+                elif action == 4:  # UPDATE_LATENCY
+                    entry["latency"] = buf.read_varint()
+                elif action == 5:  # UPDATE_DISPLAY_NAME
+                    if buf.read_bool():
+                        entry["display_name"] = component_to_text(read_nbt(buf), self._translations)
+                elif action == 6:  # UPDATE_LIST_ORDER
+                    buf.read_varint()
+                elif action == 7:  # UPDATE_HAT
+                    buf.read_bool()
+            with self._lock:
+                snapshot = dict(entry)
+            if is_new:
+                new_players.append(snapshot)
+            else:
+                updated.append(snapshot)
+        for snapshot in new_players:
+            self._emit(Event("player_join", text=snapshot.get("name") or snapshot["uuid"], data=snapshot))
+        for snapshot in updated:
+            self._emit(Event("player_update", text=snapshot.get("name") or snapshot["uuid"], data=snapshot))
+
+    def _handle_player_info_remove(self, buf: PacketBuffer) -> None:
+        count = buf.read_varint()
+        removed: list[dict] = []
+        with self._lock:
+            for _ in range(max(0, count)):
+                uid = str(buf.read_uuid())
+                entry = self.players.pop(uid, None)
+                if entry is not None:
+                    removed.append(entry)
+        for entry in removed:
+            self._emit(Event("player_leave", text=entry.get("name") or entry["uuid"], data=entry))
+
     def _next_sequence(self) -> int:
         with self._lock:
             self._sequence = (self._sequence + 1) & 0x7FFFFFFF
@@ -874,6 +967,16 @@ class Bot:
     def _emit(self, event: Event) -> None:
         with self._cond:
             self._events.append(event)
+            self._event_seq += 1
+            self._event_log.append(
+                {
+                    "seq": self._event_seq,
+                    "time": round(time.time(), 3),
+                    "type": event.type,
+                    "text": event.text,
+                    "data": event.data,
+                }
+            )
             self._cond.notify_all()
         for callback in list(self._listeners.get(event.type, ())):
             try:
@@ -1076,69 +1179,155 @@ class Bot:
         y: float,
         z: float,
         *,
-        step: float = 0.2,
-        interval: float = 0.05,
+        step: float = 0.28,
+        interval: float = 0.06,
         look_at: bool = True,
         settle: float = 1.5,
+        auto_jump: bool = True,
+        max_stuck: int = 3,
+        tolerance: float = 0.35,
     ) -> bool:
-        """按小步长移动到目标坐标，返回是否实际到达。
+        """按小步长闭环移动到目标坐标，返回是否到达。
 
-        被地形/方块阻挡时服务端会把玩家拉回，本方法检测到这种情况会立即
-        停止（而不是继续向障碍物发包刷屏），并返回 ``False``；此时
-        ``self.position`` 停在服务端最后接受的位置。
+        与旧版「开环插值」不同，这里利用服务端的碰撞复算做反馈：
+        ``ServerGamePacketListenerImpl.handlePlayerPositionChange`` 会先
+        ``player.move()`` 再比较残差，残差 >0.0625（即 0.25 格）就发
+        ``ClientboundPlayerPosition`` 把我们拉回；收到这种纠正说明前方
+        被方块挡住。
 
-        ``settle`` 为进服后等待首批区块加载的最长秒数，避免在区块未就绪
-        时移动触发 "standing on air"；设为 0 可跳过。
+        被挡住且 ``auto_jump=True`` 时，会尝试一次向前跳跃越过 1 格高的
+        台阶；连续 ``max_stuck`` 次仍过不去则返回 ``False``，并把
+        ``self.position`` 留在服务端最后接受的位置。
+
+        ``settle`` 为进服后等待首批区块加载的最长秒数；``tolerance`` 为
+        水平到达判定半径；``interval`` 是每步最小间隔（服务端一 tick
+        只接受一个带坐标的移动包，故不得小于 0.06）。
         """
         # 进服后等首批区块到达，降低瞬间移动被判异常的概率
         if settle > 0 and not self._chunks_received:
             deadline = time.time() + settle
             while not self._chunks_received and time.time() < deadline and self.connected:
                 time.sleep(0.05)
-        start = self.position
-        dx, dy, dz = x - start[0], y - start[1], z - start[2]
-        distance = (dx * dx + dy * dy + dz * dz) ** 0.5
-        if distance == 0:
-            return True
-        steps = max(1, int(distance / max(0.01, step) + 0.999))
         if look_at:
             self.look_at(x, y, z)
-        blocked = 0
-        last_accepted = self.position
         self._move_stop.clear()
-        for index in range(1, steps + 1):
+
+        sx, sy, sz = self.position
+        distance = ((x - sx) ** 2 + (y - sy) ** 2 + (z - sz) ** 2) ** 0.5
+        # 名义速度 ≈ step/interval；给 3 倍余量再兜底 5 秒，防止死循环
+        deadline = time.time() + 3.0 * distance / max(0.05, step / interval) + 5.0
+
+        last_epoch = self._position_epoch
+        intended = self.position
+        stuck = 0
+        vertical_locked = False  # 被地面/台阶修正过高度后，不再强行插值 y
+
+        while time.time() < deadline:
             if not self.connected:
                 raise Disconnected("移动过程中连接已断开")
             if self._move_stop.is_set():
                 return False
-            ratio = index / steps
-            expected = (start[0] + dx * ratio, start[1] + dy * ratio, start[2] + dz * ratio)
-            self.position = expected
-            self.on_ground = abs(dy) <= 0.01 or index == steps
-            self._send_position()
-            time.sleep(interval)
-            # 服务端若拒绝（碰撞/越界），reader 线程会把 self.position 修正回拉回点
-            actual = self.position
-            advanced = ((actual[0] - last_accepted[0]) ** 2 + (actual[2] - last_accepted[2]) ** 2) ** 0.5
-            expected_h = (((expected[0] - last_accepted[0]) ** 2 + (expected[2] - last_accepted[2]) ** 2) ** 0.5)
-            if expected_h > 0.001 and advanced < expected_h * 0.5:
-                blocked += 1
-                if blocked >= 2:
-                    return False
+
+            # 上一包是否被服务端拉回（1 tick 后纠正基本已到达 reader 线程）
+            if self._position_epoch != last_epoch:
+                actual = self.position
+                last_epoch = self._position_epoch
+                back = ((actual[0] - intended[0]) ** 2 + (actual[2] - intended[2]) ** 2) ** 0.5
+                if back > max(0.1, step * 0.4):
+                    stuck += 1
+                    if auto_jump and stuck <= max_stuck:
+                        self._hop_forward(x - actual[0], z - actual[2])
+                        last_epoch = self._position_epoch
+                        intended = self.position
+                        continue
+                    if stuck > max_stuck:
+                        return False
+                else:
+                    stuck = 0
+                    if abs(actual[1] - intended[1]) > 0.3:
+                        # 只被竖直方向修正：说明踩到了地面/台阶，采纳服务端高度
+                        vertical_locked = True
+
+            cx, cy, cz = self.position
+            dx, dz = x - cx, z - cz
+            horiz = (dx * dx + dz * dz) ** 0.5
+            vert = y - cy
+            if horiz <= tolerance and abs(vert) <= 1.25:
+                return True
+            if horiz <= tolerance and vertical_locked:
+                # 水平已到位，但高度差被地形锁死（不能飞/不能挖），不再空转
+                return False
+
+            if horiz > 1e-6:
+                move = min(step, horiz)
+                nx = cx + dx / horiz * move
+                nz = cz + dz / horiz * move
             else:
-                blocked = 0
-                last_accepted = actual
-        return True
+                nx, nz = cx, cz
+            if vertical_locked or abs(vert) <= 0.05:
+                ny = cy
+            else:
+                # 每步最多升降 0.4 格，避免一步穿过整层方块
+                ny = cy + max(-0.4, min(0.4, vert))
+            self.on_ground = ny <= cy + 1e-6
+            intended = (nx, ny, nz)
+            self.position = intended
+            self._send_position()
+            if interval > 0.06:
+                time.sleep(interval - 0.06)
+        return False
+
+    def _hop_forward(self, dx: float, dz: float, *, height: float = 1.25, advance: float = 0.5) -> None:
+        """朝 (dx, dz) 方向跳一步：上升 1.25 格后落到「起跳点 +1 格」。
+
+        服务端在 ``onGround && !isOnGround && movedUpwards`` 时会调用
+        ``player.jumpFromGround()``；我们发送的 y 增量才是真正的位移。
+        若前方没有台阶，最后 1 格的抬升会被服务端按地面碰撞修正，下一轮
+        ``move_to`` 会采纳修正后的高度，不会卡死。
+        """
+        horiz = (dx * dx + dz * dz) ** 0.5
+        if horiz <= 1e-6:
+            self.jump(height)
+            return
+        ux, uz = dx / horiz, dz / horiz
+        x0, y0, z0 = self.position
+        n = 4
+        self.on_ground = False
+        # 上升段
+        for i in range(1, n + 1):
+            t = i / n
+            if self._move_stop.is_set():
+                break
+            self.position = (x0 + ux * advance * 0.5 * t, y0 + height * t, z0 + uz * advance * 0.5 * t)
+            self._send_position()
+        # 下降段：落到起跳点上方 1 格
+        for i in range(1, n + 1):
+            t = i / n
+            if self._move_stop.is_set():
+                break
+            self.position = (
+                x0 + ux * advance * (0.5 + 0.5 * t),
+                y0 + height + (1.0 - height) * t,
+                z0 + uz * advance * (0.5 + 0.5 * t),
+            )
+            self._send_position()
+        self.on_ground = True
 
     def _send_position(self) -> None:
-        # 服务端每个 tick 只接受一个带坐标的移动包（约 20/s），过快会被踢出
+        # 服务端每个 tick 只允许一个“带坐标”的移动包；且坐标含 NaN/Inf 会被判非法移动。
+        import math
+
+        x, y, z = self.position
+        if not all(math.isfinite(v) for v in (x, y, z, self.yaw, self.pitch)):
+            return  # 非法数值：直接不发，避免被踢
         now = time.monotonic()
-        last = getattr(self, "_last_position_sent", 0.0)
-        if now - last < 0.055:
-            time.sleep(0.055 - (now - last))
+        last = self._last_position_sent
+        interval = 0.06  # ≥50ms（一 tick），相对服务端 tick 留出安全余量
+        if now - last < interval:
+            time.sleep(interval - (now - last))
         self._last_position_sent = time.monotonic()
         buf = PacketBuffer()
-        buf.write_f64(self.position[0]).write_f64(self.position[1]).write_f64(self.position[2])
+        buf.write_f64(x).write_f64(y).write_f64(z)
         buf.write_f32(self.yaw).write_f32(self.pitch)
         buf.write_u8(1 if self.on_ground else 0)
         self._send("move_player_pos_rot", buf.data)
@@ -1252,8 +1441,11 @@ class Bot:
             .data,
         )
 
-    def jump(self, height: float = 1.25, interval: float = 0.05) -> None:
-        """原地跳跃：发送一条上→下的位置弧线，不改变朝向。"""
+    def jump(self, height: float = 1.25, interval: float = 0.06) -> None:
+        """原地跳跃：发送一条上→下的位置弧线，不改变朝向。
+
+        ``_send_position`` 已按 0.06s（一 tick）限速，这里不再重复 sleep。
+        """
         x, y, z = self.position
         steps = max(2, int(height / 0.25))
         rise = [y + height * i / steps for i in range(1, steps + 1)]
@@ -1262,7 +1454,6 @@ class Bot:
         for py in rise + fall:
             self.position = (x, py, z)
             self._send_position()
-            time.sleep(interval)
         self.position = (x, y, z)
         self.on_ground = True
         self._send_position()
@@ -1450,7 +1641,7 @@ class Bot:
         return False
 
     def get_entities(self) -> list[dict]:
-        """返回附近已知实体（按与自身距离升序）。"""
+        """返回附近已知实体（按与自身距离升序）。玩家实体附带名字。"""
         with self._lock:
             px, py, pz = self.position
             result = []
@@ -1458,16 +1649,132 @@ class Bot:
                 dx = entity["x"] - px
                 dy = entity["y"] - py
                 dz = entity["z"] - pz
-                result.append(
-                    {
-                        "id": entity["id"],
-                        "type": entity.get("type_name") or entity.get("type_id"),
-                        "position": [round(entity["x"], 3), round(entity["y"], 3), round(entity["z"], 3)],
-                        "distance": round((dx * dx + dy * dy + dz * dz) ** 0.5, 3),
-                    }
-                )
+                item = {
+                    "id": entity["id"],
+                    "uuid": entity.get("uuid"),
+                    "type": entity.get("type_name") or entity.get("type_id"),
+                    "position": [round(entity["x"], 3), round(entity["y"], 3), round(entity["z"], 3)],
+                    "distance": round((dx * dx + dy * dy + dz * dz) ** 0.5, 3),
+                }
+                player = self.players.get(entity.get("uuid") or "")
+                if player and player.get("name"):
+                    item["name"] = player["name"]
+                    item["type"] = "player"
+                result.append(item)
             result.sort(key=lambda e: e["distance"])
             return result
+
+    # ================================================================== 对外观察接口（供 AI agent）
+    def get_players(self) -> list[dict]:
+        """返回 Tab 列表中的玩家（含位置关联，如果该玩家实体在附近）。"""
+        with self._lock:
+            players = [dict(entry) for entry in self.players.values()]
+        positions = {e["uuid"]: e for e in self.get_entities() if e.get("uuid")}
+        result = []
+        for entry in players:
+            item = dict(entry)
+            entity = positions.get(entry["uuid"])
+            if entity:
+                item["position"] = entity["position"]
+                item["distance"] = entity["distance"]
+            result.append(item)
+        result.sort(key=lambda p: (p.get("distance") is None, p.get("distance") or 0.0, p.get("name") or ""))
+        return result
+
+    def get_events(
+        self,
+        since: int = 0,
+        limit: int = 100,
+        types: list[str] | tuple[str, ...] | None = None,
+    ) -> dict:
+        """按游标 ``since`` 增量读取事件（可重复读，不消费）。
+
+        返回 ``{"events": [...], "cursor": 最新序号, "dropped": 是否已丢事件}``。
+        ``dropped=True`` 表示 ``since`` 太旧，环形缓冲已覆盖，agent 应改用
+        ``observe`` 重建状态。
+        """
+        wanted = set(types) if types else None
+        with self._cond:
+            cursor = self._event_seq
+            oldest = self._event_log[0]["seq"] if self._event_log else cursor + 1
+            events = [
+                event
+                for event in self._event_log
+                if event["seq"] > since and (wanted is None or event["type"] in wanted)
+            ]
+        dropped = since < oldest - 1
+        return {"events": events[: max(0, limit)], "cursor": cursor, "dropped": dropped}
+
+    def wait_event(
+        self,
+        since: int = 0,
+        timeout: float | None = None,
+        types: list[str] | tuple[str, ...] | None = None,
+    ) -> dict:
+        """阻塞等待 ``seq > since`` 的事件，最多 ``timeout`` 秒。
+
+        超时或连接断开时返回空 ``events``，调用方可用 ``cursor`` 判断进度。
+        与 ``poll_events`` 不同，这里不消费事件，多个 agent 可各自读。
+        """
+        wanted = set(types) if types else None
+        deadline = None if timeout is None else time.time() + timeout
+        with self._cond:
+            while True:
+                oldest = self._event_log[0]["seq"] if self._event_log else self._event_seq + 1
+                events = [
+                    event
+                    for event in self._event_log
+                    if event["seq"] > since and (wanted is None or event["type"] in wanted)
+                ]
+                if events:
+                    return {"events": events, "cursor": self._event_seq, "dropped": since < oldest - 1}
+                if not self.connected:
+                    return {"events": [], "cursor": self._event_seq, "dropped": False, "closed": True}
+                remaining = None if deadline is None else deadline - time.time()
+                if remaining is not None and remaining <= 0:
+                    return {"events": [], "cursor": self._event_seq, "dropped": False}
+                self._cond.wait(remaining)
+
+    def observe(self) -> dict:
+        """一次性返回完整观察快照，供 AI agent 做决策。
+
+        包含自身状态、附近实体、玩家列表、背包、打开的容器、最近聊天，
+        以及事件游标（后续用 ``events`` 增量拉取）。
+        """
+        with self._lock:
+            self_state = {
+                "username": self.username,
+                "uuid": str(self.uuid),
+                "entity_id": self.entity_id,
+                "position": [round(v, 3) for v in self.position],
+                "yaw": round(self.yaw, 3),
+                "pitch": round(self.pitch, 3),
+                "on_ground": self.on_ground,
+                "health": self.health,
+                "food": self.food,
+                "saturation": round(self.saturation, 3),
+                "game_mode": self.game_mode,
+                "dimension": self.dimension,
+                "held_slot": self.held_slot,
+            }
+            cursor = self._event_seq
+            recent_chat = [
+                {"seq": event["seq"], "time": event["time"], "text": event["text"],
+                 "sender": (event["data"] or {}).get("sender")}
+                for event in self._event_log
+                if event["type"] == "chat"
+            ][-10:]
+        return {
+            "connected": self.connected,
+            "time": round(time.time(), 3),
+            "self": self_state,
+            "players": self.get_players(),
+            "entities": self.get_entities(),
+            "inventory": self.get_inventory(),
+            "container": self.get_container(),
+            "recent_chat": recent_chat,
+            "event_cursor": cursor,
+        }
 
     def status(self, timeout: float = 5.0) -> dict:
         from .connection import ping_server
