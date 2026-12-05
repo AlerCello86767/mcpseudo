@@ -122,6 +122,14 @@ class Bot:
         self.entities: dict[int, dict] = {}
         self._move_stop = threading.Event()
 
+        # 打开的容器（箱子等）界面内容
+        self.open_container: dict | None = None
+        self.container_items: dict[int, dict] = {}
+        self.container_size = 0
+        self.container_state_id = 0
+        self.container_complete = True
+        self._container_errors: list[dict] = []
+
         # 游戏内私聊指令白名单（玩家名小写）
         self.command_whitelist = {name.lower() for name in (command_whitelist or ())}
         # 是否把所有收到的聊天信息打印到 stdout（调试 /msg 格式用）
@@ -488,6 +496,12 @@ class Bot:
         if packet_id == ids["container_set_content"]:
             self._handle_container_content(buf)
             return
+        if packet_id == ids["open_screen"]:
+            self._handle_open_screen(buf)
+            return
+        if packet_id == ids["container_close"]:
+            self._handle_container_close(buf)
+            return
         if packet_id == ids["container_set_slot"]:
             self._handle_container_slot(buf)
             return
@@ -737,7 +751,7 @@ class Bot:
 
     def _handle_container_content(self, buf: PacketBuffer) -> None:
         container_id = buf.read_varint()
-        buf.read_varint()  # state id
+        state_id = buf.read_varint()
         count = buf.read_varint()
         parsed: dict[int, dict] = {}
         error: dict | None = None
@@ -751,17 +765,43 @@ class Bot:
                 raise items.ItemParseError(f"包尾残留 {buf.remaining()} 字节（组件解析可能失配）")
         except Exception as exc:  # noqa: BLE001 - 解析失败只降级，绝不让收包循环崩溃
             error = {"error": f"{type(exc).__name__}: {exc}"}
-        if container_id != 0:  # 只关心玩家自身背包（容器 0）
-            return
+        if container_id == 0:  # 玩家自身背包
+            with self._lock:
+                if error is None:
+                    self.inventory = parsed
+                    self.inventory_complete = True
+                    self._inventory_errors = []
+                else:
+                    self.inventory.update(parsed)
+                    self.inventory_complete = False
+                    self._inventory_errors = [error]
+        else:  # 打开的容器（箱子等）
+            with self._lock:
+                if self.open_container is None:
+                    self.open_container = {"id": container_id, "type": None, "title": None}
+                self.container_state_id = state_id
+                self.container_size = count
+                self.container_items = parsed
+                self.container_complete = error is None
+                self._container_errors = [] if error is None else [error]
+
+    def _handle_open_screen(self, buf: PacketBuffer) -> None:
+        container_id = buf.read_varint()
+        menu_type = buf.read_varint()
+        title = component_to_text(read_nbt(buf), self._translations)
         with self._lock:
-            if error is None:
-                self.inventory = parsed
-                self.inventory_complete = True
-                self._inventory_errors = []
-            else:
-                self.inventory.update(parsed)
-                self.inventory_complete = False
-                self._inventory_errors = [error]
+            self.open_container = {"id": container_id, "type": menu_type, "title": title}
+            self.container_items = {}
+            self.container_size = 0
+            self.container_complete = True
+            self._container_errors = []
+        self._emit(Event("container_open", text=title, data={"id": container_id, "type": menu_type}))
+
+    def _handle_container_close(self, buf: PacketBuffer) -> None:
+        container_id = buf.read_varint()
+        with self._lock:
+            if self.open_container is not None and self.open_container.get("id") == container_id:
+                self.open_container = None
 
     def _store_slot(self, slot: int, buf: PacketBuffer) -> None:
         head = items.parse_item_stack_head(buf)
@@ -774,11 +814,20 @@ class Bot:
 
     def _handle_container_slot(self, buf: PacketBuffer) -> None:
         container_id = buf.read_varint()
-        buf.read_varint()  # state id
+        state_id = buf.read_varint()
         slot = buf.read_i16()
-        if container_id != 0:
+        if container_id == 0:
+            self._store_slot(slot, buf)
             return
-        self._store_slot(slot, buf)
+        # 已打开容器内的单格更新
+        head = items.parse_item_stack_head(buf)
+        with self._lock:
+            self.container_state_id = state_id
+            if head is None:
+                self.container_items.pop(slot, None)
+            else:
+                head["item_name"] = self._registries.item_name(head["item_id"])
+                self.container_items[slot] = head
 
     def _handle_set_player_inventory(self, buf: PacketBuffer) -> None:
         slot = buf.read_varint()
@@ -1105,8 +1154,8 @@ class Bot:
         buf = PacketBuffer()
         buf.write_varint(entity_id)
         buf.write_varint(hand)
-        buf.write_u8(0)  # LpVec3 零向量
-        buf.write_bool(sneaking)
+        buf.write_u8(0)  # LpVec3 零向量：按 LpVec3.write，接近 0 时只写 1 字节 0x00
+        buf.write_bool(sneaking)  # usingSecondaryAction = 是否潜行
         self._send("interact", buf.data)
 
     def use_item(self, hand: int = protocol.HAND_MAIN) -> None:
@@ -1288,6 +1337,117 @@ class Bot:
                 "complete": self.inventory_complete,
                 "errors": list(self._inventory_errors),
             }
+
+    def get_container(self) -> dict:
+        """返回当前打开的容器（箱子等）内容；未打开时 ``{"open": False}``。"""
+        with self._lock:
+            if self.open_container is None:
+                return {"open": False}
+            slots: dict[int, dict] = {}
+            for slot, stack in self.container_items.items():
+                if not stack:
+                    continue
+                slots[slot] = {
+                    "item": stack.get("item_name") or stack.get("item_id"),
+                    "item_id": stack.get("item_id"),
+                    "count": stack.get("count"),
+                    "components": stack.get("components") or [],
+                }
+            return {
+                "open": True,
+                "id": self.open_container.get("id"),
+                "type": self.open_container.get("type"),
+                "title": self.open_container.get("title"),
+                "size": self.container_size,
+                "state_id": self.container_state_id,
+                "occupied": len(slots),
+                "slots": slots,
+                "complete": self.container_complete,
+                "errors": list(self._container_errors),
+            }
+
+    def click_slot(self, slot: int, button: int = 0, mode: int = 0) -> None:
+        """点击当前打开容器的一个槽位。
+
+        mode: 0=PICKUP(左键取/放), 1=QUICK_MOVE(Shift), 2=SWAP, 4=THROW 等。
+        """
+        container_id = self.open_container.get("id") if self.open_container else 0
+        buf = PacketBuffer()
+        buf.write_varint(container_id)
+        buf.write_varint(self.container_state_id)
+        buf.write_i16(slot)
+        buf.write_i8(button)
+        buf.write_varint(mode)
+        buf.write_varint(0)      # changedSlots：空（不预测变更）
+        buf.write_bool(False)    # carriedItem = HashedStack.EMPTY（bool false）
+        self._send("container_click", buf.data)
+
+    def enter_main_city(
+        self,
+        *,
+        entity_id: int | None = None,
+        entity_pos: tuple[float, float, float] = (7.591, 112.0, 8.3),
+        menu_slot: int = 4,
+        open_timeout: float = 10.0,
+        teleport_timeout: float = 6.0,
+        retries: int = 5,
+    ) -> bool:
+        """一键进主城：定位传送菜单 NPC → 右键打开菜单 → 点击 menu_slot 按钮 → 传送。
+
+        需先 ``connect()``。返回是否成功（检测到坐标明显变化即视为已传送）。
+        ``entity_id`` 指定则用之，否则在 ``entity_pos`` 附近找（优先 type 159）。
+        """
+        # 1) 定位 NPC
+        target = None
+        if entity_id is not None:
+            target = next((e for e in self.get_entities() if e["id"] == entity_id), None)
+        if target is None:
+            def _d2(e):
+                ex, _, ez = e["position"]
+                return (ex - entity_pos[0]) ** 2 + (ez - entity_pos[2]) ** 2
+
+            near = sorted((e for e in self.get_entities() if _d2(e) <= 9.0), key=_d2)
+            target = next((e for e in near if e.get("type") == 159), near[0] if near else None)
+        if target is None:
+            return False
+
+        # 2) 靠近并面向
+        ex, ey, ez = target["position"]
+        if ((ex - self.position[0]) ** 2 + (ez - self.position[2]) ** 2) ** 0.5 > 2.5:
+            self.move_to(ex, ey, ez)
+        self.look_at(ex, ey + 1.0, ez)
+        time.sleep(0.2)
+
+        # 3) 打开菜单
+        start = list(self.position)
+        self.interact(target["id"])
+        deadline = time.time() + open_timeout
+        while time.time() < deadline:
+            if self.get_container().get("open"):
+                break
+            if not self.connected:
+                return False
+            time.sleep(0.2)
+        else:
+            return False
+
+        # 4) 点击按钮，重试直到传送
+        for _ in range(max(1, retries)):
+            cont = self.get_container()
+            if not cont.get("open"):  # 菜单被关了就重新打开
+                self.interact(target["id"])
+                time.sleep(1.2)
+            self.click_slot(menu_slot, 0, 0)
+            tele_deadline = time.time() + teleport_timeout
+            while time.time() < tele_deadline:
+                time.sleep(0.4)
+                if not self.connected:
+                    return False
+                if ((self.position[0] - start[0]) ** 2
+                        + (self.position[1] - start[1]) ** 2
+                        + (self.position[2] - start[2]) ** 2) ** 0.5 > 2.0:
+                    return True
+        return False
 
     def get_entities(self) -> list[dict]:
         """返回附近已知实体（按与自身距离升序）。"""

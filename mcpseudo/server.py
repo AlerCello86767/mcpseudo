@@ -180,6 +180,20 @@ class ControlServer:
             return {"broken": True, "position": list(pos)}
         if op == "get_inventory":
             return bot.get_inventory()
+        if op == "get_container":
+            return bot.get_container()
+        if op == "click_slot":
+            bot.click_slot(
+                int(request["slot"]), int(request.get("button", 0)), int(request.get("mode", 0))
+            )
+            return {"clicked": int(request["slot"])}
+        if op == "enter_main_city":
+            entity_id = request.get("entity_id")
+            ok = bot.enter_main_city(
+                entity_id=int(entity_id) if entity_id is not None else None,
+                menu_slot=int(request.get("slot", 4)),
+            )
+            return {"success": ok, "position": list(bot.position)}
         if op == "get_entities":
             return bot.get_entities()
         if op == "chat":
