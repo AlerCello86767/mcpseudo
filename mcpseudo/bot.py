@@ -153,7 +153,7 @@ class Bot:
         self._listeners: dict[str, list[Callable[[Event], None]]] = {}
 
     # ================================================================== 连接
-    def connect(self, timeout: float = 30.0) -> "Bot":
+    def connect(self, timeout: float = 60.0) -> "Bot":
         """完成握手、登录、配置阶段，直到进入游戏并落地。"""
         self._connection.connect()
         self._running = True

@@ -9,7 +9,7 @@ import zlib
 
 from . import protocol
 from .buffer import PacketBuffer, decode_varint, encode_varint
-from .crypto import CFB8Cipher
+from .crypto import new_cfb8
 
 
 class ConnectionClosed(ConnectionError):
@@ -24,8 +24,8 @@ class Connection:
         self._socket: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._compression_threshold = -1
-        self._encryptor: CFB8Cipher | None = None
-        self._decryptor: CFB8Cipher | None = None
+        self._encryptor = None
+        self._decryptor = None
         self._closed = False
 
     # ------------------------------------------------------------------ 生命周期
@@ -58,8 +58,8 @@ class Connection:
         self._compression_threshold = threshold
 
     def enable_encryption(self, shared_secret: bytes) -> None:
-        self._encryptor = CFB8Cipher(shared_secret)
-        self._decryptor = CFB8Cipher(shared_secret)
+        self._encryptor = new_cfb8(shared_secret)
+        self._decryptor = new_cfb8(shared_secret)
 
     # ------------------------------------------------------------------ 发送
     def send(self, packet_id: int, payload: bytes = b"") -> None:

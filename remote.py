@@ -26,7 +26,7 @@ def main() -> int:
     parser.add_argument("--config", default="auth.json", help="服务器/账号配置（默认 auth.json）")
     parser.add_argument("--host", default="0.0.0.0", help="控制服务监听地址（默认 0.0.0.0）")
     parser.add_argument("--port", type=int, default=12345, help="控制服务监听端口（默认 12345）")
-    parser.add_argument("--timeout", type=float, default=30.0, help="进服超时秒数")
+    parser.add_argument("--timeout", type=float, default=60.0, help="进服超时秒数（纯 Python 加密较慢，可调大）")
     parser.add_argument(
         "--ms",
         action="store_true",

@@ -51,6 +51,12 @@ def _mul(a: int, b: int) -> int:
     return result
 
 
+# 预计算表：SubBytes 用 C 级 translate，MixColumns 用查表（避免逐位 _mul 循环）
+SBOX_TABLE = bytes(SBOX)
+MUL2 = bytes(_xtime(v) for v in range(256))
+MUL3 = bytes((_xtime(v) ^ v) for v in range(256))
+
+
 class AES128:
     def __init__(self, key: bytes) -> None:
         if len(key) != 16:
@@ -68,43 +74,39 @@ class AES128:
             self._round_keys.extend(word)
 
     def encrypt_block(self, block: bytes) -> bytes:
-        state = list(block)
+        state = bytearray(block)
         self._add_round_key(state, 0)
         for rnd in range(1, 10):
-            self._sub_bytes(state)
+            state[:] = state.translate(SBOX_TABLE)
             self._shift_rows(state)
             self._mix_columns(state)
             self._add_round_key(state, rnd)
-        self._sub_bytes(state)
+        state[:] = state.translate(SBOX_TABLE)
         self._shift_rows(state)
         self._add_round_key(state, 10)
         return bytes(state)
 
-    def _add_round_key(self, state: list[int], rnd: int) -> None:
+    def _add_round_key(self, state: bytearray, rnd: int) -> None:
         offset = rnd * 16
         for i in range(16):
             state[i] ^= self._round_keys[offset + i]
 
     @staticmethod
-    def _sub_bytes(state: list[int]) -> None:
-        for i in range(16):
-            state[i] = SBOX[state[i]]
-
-    @staticmethod
-    def _shift_rows(state: list[int]) -> None:
+    def _shift_rows(state: bytearray) -> None:
         for row in range(1, 4):
             values = [state[4 * col + row] for col in range(4)]
             for col in range(4):
                 state[4 * col + row] = values[(col + row) % 4]
 
     @staticmethod
-    def _mix_columns(state: list[int]) -> None:
+    def _mix_columns(state: bytearray) -> None:
         for col in range(4):
-            a0, a1, a2, a3 = state[4 * col:4 * col + 4]
-            state[4 * col + 0] = _mul(a0, 2) ^ _mul(a1, 3) ^ a2 ^ a3
-            state[4 * col + 1] = a0 ^ _mul(a1, 2) ^ _mul(a2, 3) ^ a3
-            state[4 * col + 2] = a0 ^ a1 ^ _mul(a2, 2) ^ _mul(a3, 3)
-            state[4 * col + 3] = _mul(a0, 3) ^ a1 ^ a2 ^ _mul(a3, 2)
+            i = 4 * col
+            a0, a1, a2, a3 = state[i], state[i + 1], state[i + 2], state[i + 3]
+            state[i] = MUL2[a0] ^ MUL3[a1] ^ a2 ^ a3
+            state[i + 1] = a0 ^ MUL2[a1] ^ MUL3[a2] ^ a3
+            state[i + 2] = a0 ^ a1 ^ MUL2[a2] ^ MUL3[a3]
+            state[i + 3] = MUL3[a0] ^ a1 ^ a2 ^ MUL2[a3]
 
 
 class CFB8Cipher:
@@ -134,6 +136,66 @@ class CFB8Cipher:
             self._shift_register = self._shift_register[1:] + bytes((cipher,))
             out.append(plain)
         return bytes(out)
+
+
+class _CryptographyCFB8:
+    """基于 cryptography（OpenSSL）的 AES/CFB8，C 实现，速度远快于纯 Python。"""
+
+    def __init__(self, key: bytes) -> None:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        cipher = Cipher(algorithms.AES(key), modes.CFB8(key))
+        self._enc = cipher.encryptor()
+        self._dec = cipher.decryptor()
+
+    def encrypt(self, data: bytes) -> bytes:
+        return self._enc.update(data)
+
+    def decrypt(self, data: bytes) -> bytes:
+        return self._dec.update(data)
+
+
+class _PyCryptodomeCFB8:
+    """基于 pycryptodome 的 AES/CFB8（segment_size=8），C 实现。"""
+
+    def __init__(self, key: bytes) -> None:
+        from Crypto.Cipher import AES
+
+        self._cipher = AES.new(key, AES.MODE_CFB, iv=key, segment_size=8)
+
+    def encrypt(self, data: bytes) -> bytes:
+        return self._cipher.encrypt(data)
+
+    def decrypt(self, data: bytes) -> bytes:
+        return self._cipher.decrypt(data)
+
+
+def new_cfb8(key: bytes):
+    """创建 AES/CFB8 加解密器：优先原生库（cryptography / pycryptodome），否则纯 Python。"""
+    try:
+        return _CryptographyCFB8(key)
+    except Exception:
+        pass
+    try:
+        return _PyCryptodomeCFB8(key)
+    except Exception:
+        pass
+    return CFB8Cipher(key)
+
+
+def cfb8_backend_name() -> str:
+    """返回当前可用的 AES/CFB8 后端名（用于日志/诊断）。"""
+    try:
+        _CryptographyCFB8(b"\x00" * 16)
+        return "cryptography"
+    except Exception:
+        pass
+    try:
+        _PyCryptodomeCFB8(b"\x00" * 16)
+        return "pycryptodome"
+    except Exception:
+        pass
+    return "pure-python"
 
 
 class EncryptionError(Exception):

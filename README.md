@@ -19,6 +19,11 @@
 pip install -r requirements.txt
 ```
 
+> **性能提示**：AES/CFB8 默认用纯 Python 实现（约 30~40 KB/s）。进大服时配置阶段
+> 数据较多，可能出现进服慢/超时。建议安装原生加速库（**自动生效，无需改代码**）：
+> `pip install pycryptodome`（或 `pip install cryptography`）。
+> 也可用 `python ms_connect.py --debug` 查看卡在哪一步、`--timeout 120` 放宽超时。
+
 ## 2. 目录说明
 
 | 文件 | 说明 |
